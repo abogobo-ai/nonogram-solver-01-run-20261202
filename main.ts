@@ -2,14 +2,13 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 const U = 0, F = 1, E = 2;
 let W = 0; // deterministic work counter (no clock): 1 per line solve, 2 per marginal DP
-function parse(t: string) {
+function PA(t: string) {
   const l = t.trim().split('\n');
   const [w, h] = l[0].split(' ').map(Number);
   const c = (s: string) => (s.trim() === '0' ? [] : s.trim().split(' ').map(Number));
   return { w, h, rows: l.slice(1, 1 + h).map(c), cols: l.slice(1 + h, 1 + h + w).map(c) };
 }
-// Exact line solve: forced cells (0 unknown) or null. fwd/bwd existence DP.
-function solveLine(line: Int8Array, clue: number[]) {
+function SL(line: Int8Array, clue: number[]) {
   const L = line.length, k = clue.length;
   const eb = new Int32Array(L + 1), fb = new Int32Array(L + 1);
   for (let i = 0; i < L; i++) { eb[i + 1] = eb[i] + (line[i] === E ? 1 : 0); fb[i + 1] = fb[i] + (line[i] === F ? 1 : 0); }
@@ -61,8 +60,7 @@ function solveLine(line: Int8Array, clue: number[]) {
   }
   return out;
 }
-// Fixed-point line solving with dirty lines. Returns 'solved'|'stuck'|'contradiction'.
-function lineSolve(p: any, g: Int8Array, dr?: Uint8Array, dc?: Uint8Array) {
+function LS(p: any, g: Int8Array, dr?: Uint8Array, dc?: Uint8Array) {
   const Wd = p.w, H = p.h;
   const rd = dr ?? new Uint8Array(H).fill(1), cd = dc ?? new Uint8Array(Wd).fill(1);
   const rb = new Int8Array(Wd), cb = new Int8Array(H);
@@ -75,7 +73,7 @@ function lineSolve(p: any, g: Int8Array, dr?: Uint8Array, dc?: Uint8Array) {
       for (let x = 0; x < Wd; x++) { rb[x] = g[y * Wd + x]; if (rb[x] === U) unk++; }
       if (!unk) continue;
       W++;
-      const o = solveLine(rb, p.rows[y]);
+      const o = SL(rb, p.rows[y]);
       if (!o) return 'contradiction';
       for (let x = 0; x < Wd; x++) if (o[x] !== U && o[x] !== rb[x]) { g[y * Wd + x] = o[x]; cd[x] = 1; more = true; }
     }
@@ -86,7 +84,7 @@ function lineSolve(p: any, g: Int8Array, dr?: Uint8Array, dc?: Uint8Array) {
       for (let y = 0; y < H; y++) { cb[y] = g[y * Wd + x]; if (cb[y] === U) unk++; }
       if (!unk) continue;
       W++;
-      const o = solveLine(cb, p.cols[x]);
+      const o = SL(cb, p.cols[x]);
       if (!o) return 'contradiction';
       for (let y = 0; y < H; y++) if (o[y] !== U && o[y] !== cb[y]) { g[y * Wd + x] = o[y]; rd[y] = 1; more = true; }
     }
@@ -94,9 +92,8 @@ function lineSolve(p: any, g: Int8Array, dr?: Uint8Array, dc?: Uint8Array) {
   for (let i = 0; i < g.length; i++) if (g[i] === U) return 'stuck';
   return 'solved';
 }
-// Single-cell probing to a fixed point: tries each unknown cell both ways.
-function probe(p: any, g: Int8Array, budget: number) {
-  let r = lineSolve(p, g);
+function PB(p: any, g: Int8Array, budget: number) {
+  let r = LS(p, g);
   if (r !== 'stuck') return r;
   let A: Int8Array | null = null;
   for (let moved = true; moved;) {
@@ -109,7 +106,7 @@ function probe(p: any, g: Int8Array, budget: number) {
         t[cell] = v;
         const dr = new Uint8Array(p.h), dc = new Uint8Array(p.w);
         dr[(cell / p.w) | 0] = 1; dc[cell % p.w] = 1;
-        const s = lineSolve(p, t, dr, dc);
+        const s = LS(p, t, dr, dc);
         if (s === 'solved') { solved = t; break; }
         if (s === 'contradiction') { g[cell] = 3 - v; moved = true; break; }
         if (v === F) A = t;
@@ -123,14 +120,13 @@ function probe(p: any, g: Int8Array, budget: number) {
       if (W > budget) return 'stuck';
     }
     if (moved) {
-      const s2 = lineSolve(p, g);
+      const s2 = LS(p, g);
       if (s2 !== 'stuck') return s2;
     }
   }
   return 'stuck';
 }
-// Weighted line marginals (exact DP over placements, beliefs as weights).
-function lineMarg(clue: number[], bel: Float64Array) {
+function LM(clue: number[], bel: Float64Array) {
   const L = bel.length, k = clue.length;
   const lp = new Float64Array(L + 1);
   for (let i = 0; i < L; i++) lp[i + 1] = lp[i] + (bel[i] <= 0 ? -1e9 : Math.log(bel[i]));
@@ -184,8 +180,7 @@ function lineMarg(clue: number[], bel: Float64Array) {
   }
   return m;
 }
-// Two-message loopy BP, few iterations (early stop keeps beliefs calibrated).
-function beliefProp(p: any, g: Int8Array, iters: number) {
+function BP(p: any, g: Int8Array, iters: number) {
   const Wd = p.w, H = p.h, n = Wd * H;
   let tot = 0;
   for (let y = 0; y < H; y++) for (const c of p.rows[y]) tot += c;
@@ -202,7 +197,7 @@ function beliefProp(p: any, g: Int8Array, iters: number) {
         rb[x] = g[i] === F ? 1 : g[i] === E ? 0 : clamp(cmb(lp, Math.log(c[i] / (1 - c[i]))));
       }
       W += 2;
-      const m = lineMarg(p.rows[y], rb);
+      const m = LM(p.rows[y], rb);
       if (!m) return null;
       for (let x = 0; x < Wd; x++) {
         const i = y * Wd + x;
@@ -218,7 +213,7 @@ function beliefProp(p: any, g: Int8Array, iters: number) {
         cb[y] = g[i] === F ? 1 : g[i] === E ? 0 : clamp(cmb(lp, Math.log(r[i] / (1 - r[i]))));
       }
       W += 2;
-      const m = lineMarg(p.cols[x], cb);
+      const m = LM(p.cols[x], cb);
       if (!m) return null;
       for (let y = 0; y < H; y++) {
         const i = y * Wd + x;
@@ -237,20 +232,20 @@ function beliefProp(p: any, g: Int8Array, iters: number) {
   }
   return b;
 }
-function solveOne(p: any) {
+function SO(p: any) {
   const n = p.w * p.h;
   const budget = n >= 2500 ? 100000 : n >= 1500 ? 220000 : 60000;
   const startW = W;
   const g = new Int8Array(n);
-  const pr = probe(p, g, startW + 120000);
+  const pr = PB(p, g, startW + 120000);
   if (pr === 'solved') return g;
   let beliefs: Float64Array | null = null, sinceBP = 1e9;
   const rec = (gg: Int8Array): Int8Array | null => {
     if (W - startW > budget) return null;
-    const s = lineSolve(p, gg);
+    const s = LS(p, gg);
     if (s === 'contradiction' || W - startW > budget) return null;
     if (s === 'solved') return gg;
-    if (!beliefs || sinceBP >= 4) { beliefs = beliefProp(p, gg, 3); sinceBP = 0; }
+    if (!beliefs || sinceBP >= 4) { beliefs = BP(p, gg, 3); sinceBP = 0; }
     const b = beliefs;
     if (b) {
       let bi = -1, bc = -1;
@@ -284,8 +279,8 @@ function solveOne(p: any) {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 for (const id of readdirSync(I).sort()) {
-  const p = parse(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const g = solveOne(p);
+  const p = PA(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
+  const g = SO(p);
   const rows: string[] = [];
   for (let y = 0; y < p.h; y++) {
     let s = '';
