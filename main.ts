@@ -1,18 +1,20 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+// Nonogram solver v2: kit line-solve + probe (small puzzles) + BP(3)-guided DFS.
+// Deterministic: budgets are work counters only (no clock, no unseeded random).
+// Reads /input/<id>/puzzle.txt, writes /output/<id>/solution.txt for i001..i010.
+import fs from 'node:fs';
 const U = 0, F = 1, E = 2;
-let W = 0; // deterministic work counter (no clock): 1 per line solve, 2 per marginal DP
-function PA(t: string) {
-  const l = t.trim().split('\n');
-  const [w, h] = l[0].split(' ').map(Number);
-  const c = (s: string) => (s.trim() === '0' ? [] : s.trim().split(' ').map(Number));
-  return { w, h, rows: l.slice(1, 1 + h).map(c), cols: l.slice(1 + h, 1 + h + w).map(c) };
+function readPuzzle(id) {
+  const lines = fs.readFileSync(`/input/${id}/puzzle.txt`, 'utf8').trim().split('\n');
+  const [W, H] = lines[0].split(' ').map(Number);
+  const clue = l => l.trim() === '0' ? [] : l.trim().split(' ').map(Number);
+  return { width: W, height: H, rows: lines.slice(1, 1 + H).map(clue), cols: lines.slice(1 + H, 1 + H + W).map(clue) };
 }
-function SL(line: Int8Array, clue: number[]) {
+// Exact line solve (kit's fwd/bwd reachability). Writes forced cells into out; false = contradiction.
+function solveLine(line, clue, out) {
   const L = line.length, k = clue.length;
   const eb = new Int32Array(L + 1), fb = new Int32Array(L + 1);
   for (let i = 0; i < L; i++) { eb[i + 1] = eb[i] + (line[i] === E ? 1 : 0); fb[i + 1] = fb[i] + (line[i] === F ? 1 : 0); }
-  const noE = (a: number, b: number) => eb[b] - eb[a] === 0, noF = (a: number, b: number) => fb[b] - fb[a] === 0;
+  const noE = (a, b) => eb[b] - eb[a] === 0, noF = (a, b) => fb[b] - fb[a] === 0;
   const W1 = L + 1, fwd = new Uint8Array((k + 1) * W1);
   for (let i = 0; i <= L; i++) fwd[i] = noF(0, i) ? 1 : 0;
   for (let j = 1; j <= k; j++) {
@@ -20,11 +22,14 @@ function SL(line: Int8Array, clue: number[]) {
     for (let i = 1; i <= L; i++) {
       let ok = fwd[j * W1 + i - 1] === 1 && line[i - 1] !== F;
       const s = i - len;
-      if (!ok && s >= 0 && noE(s, i)) ok = j === 1 ? fwd[s] === 1 : s >= 1 && line[s - 1] !== F && fwd[(j - 1) * W1 + s - 1] === 1;
+      if (!ok && s >= 0 && noE(s, i)) {
+        if (j === 1) ok = fwd[s] === 1;
+        else ok = s >= 1 && line[s - 1] !== F && fwd[(j - 1) * W1 + s - 1] === 1;
+      }
       fwd[j * W1 + i] = ok ? 1 : 0;
     }
   }
-  if (fwd[k * W1 + L] !== 1) return null;
+  if (fwd[k * W1 + L] !== 1) return false;
   const W2 = L + 2, bwd = new Uint8Array((k + 1) * W2);
   for (let i = 0; i <= L; i++) bwd[k * W2 + i] = noF(i, L) ? 1 : 0;
   for (let j = k - 1; j >= 0; j--) {
@@ -32,11 +37,14 @@ function SL(line: Int8Array, clue: number[]) {
     for (let i = L - 1; i >= 0; i--) {
       let ok = line[i] !== F && bwd[j * W2 + i + 1] === 1;
       const e = i + len;
-      if (!ok && e <= L && noE(i, e)) ok = j === k - 1 ? bwd[k * W2 + e] === 1 : e < L && line[e] !== F && bwd[(j + 1) * W2 + e + 1] === 1;
+      if (!ok && e <= L && noE(i, e)) {
+        if (j === k - 1) ok = bwd[k * W2 + e] === 1;
+        else ok = e < L && line[e] !== F && bwd[(j + 1) * W2 + e + 1] === 1;
+      }
       bwd[j * W2 + i] = ok ? 1 : 0;
     }
   }
-  const out = new Int8Array(L), canE = new Uint8Array(L), fill = new Int32Array(L + 1);
+  const canE = new Uint8Array(L), fill = new Int32Array(L + 1);
   for (let c = 0; c < L; c++) {
     if (line[c] === F) continue;
     for (let j = 0; j <= k; j++) if (fwd[j * W1 + c] === 1 && bwd[j * W2 + c + 1] === 1) { canE[c] = 1; break; }
@@ -45,9 +53,11 @@ function SL(line: Int8Array, clue: number[]) {
     const len = clue[j];
     for (let s = 0; s + len <= L; s++) {
       if (!noE(s, s + len)) continue;
-      if (j === 0 ? fwd[s] !== 1 : !(s >= 1 && line[s - 1] !== F && fwd[j * W1 + s - 1] === 1)) continue;
+      const left = j === 0 ? fwd[s] === 1 : s >= 1 && line[s - 1] !== F && fwd[j * W1 + s - 1] === 1;
+      if (!left) continue;
       const e = s + len;
-      if (j === k - 1 ? bwd[k * W2 + e] !== 1 : !(e < L && line[e] !== F && bwd[(j + 1) * W2 + e + 1] === 1)) continue;
+      const right = j === k - 1 ? bwd[k * W2 + e] === 1 : e < L && line[e] !== F && bwd[(j + 1) * W2 + e + 1] === 1;
+      if (!right) continue;
       fill[s]++; fill[e]--;
     }
   }
@@ -55,82 +65,103 @@ function SL(line: Int8Array, clue: number[]) {
   for (let c = 0; c < L; c++) {
     run += fill[c];
     const f = run > 0, e = canE[c] === 1;
-    if (!f && !e) return null;
+    if (!f && !e) return false;
     out[c] = f && e ? U : f ? F : E;
   }
-  return out;
+  return true;
 }
-function LS(p: any, g: Int8Array, dr?: Uint8Array, dc?: Uint8Array) {
-  const Wd = p.w, H = p.h;
-  const rd = dr ?? new Uint8Array(H).fill(1), cd = dc ?? new Uint8Array(Wd).fill(1);
-  const rb = new Int8Array(Wd), cb = new Int8Array(H);
+function verify(p, g) {
+  const { width: W, height: H } = p;
+  const clueOf = (cells) => { const o = []; let r = 0; for (const c of cells) { if (c === F) r++; else if (r) { o.push(r); r = 0; } } if (r) o.push(r); return o; };
+  const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+  for (let y = 0; y < H; y++) if (!same(clueOf(g.subarray(y * W, (y + 1) * W)), p.rows[y])) return false;
+  for (let x = 0; x < W; x++) if (!same(clueOf(Array.from({ length: H }, (_, y) => g[y * W + x])), p.cols[x])) return false;
+  return true;
+}
+// Line solving to fixpoint (dirty tracking). Returns {status, work}.
+function lineSolve(p, g, budget, dr, dc) {
+  const { width: W, height: H, rows, cols } = p;
+  const rowDirty = dr ?? new Uint8Array(H).fill(1);
+  const colDirty = dc ?? new Uint8Array(W).fill(1);
+  const rowBuf = new Int8Array(W), rowOut = new Int8Array(W);
+  const colBuf = new Int8Array(H), colOut = new Int8Array(H);
+  let work = 0;
   for (let more = true; more;) {
     more = false;
     for (let y = 0; y < H; y++) {
-      if (!rd[y]) continue;
-      rd[y] = 0;
+      if (!rowDirty[y]) continue;
+      rowDirty[y] = 0;
       let unk = 0;
-      for (let x = 0; x < Wd; x++) { rb[x] = g[y * Wd + x]; if (rb[x] === U) unk++; }
+      for (let x = 0; x < W; x++) { rowBuf[x] = g[y * W + x]; if (rowBuf[x] === U) unk++; }
       if (!unk) continue;
-      W++;
-      const o = SL(rb, p.rows[y]);
-      if (!o) return 'contradiction';
-      for (let x = 0; x < Wd; x++) if (o[x] !== U && o[x] !== rb[x]) { g[y * Wd + x] = o[x]; cd[x] = 1; more = true; }
+      if (++work > budget) return { status: 'stuck', work };
+      if (!solveLine(rowBuf, rows[y], rowOut)) return { status: 'contradiction', work };
+      for (let x = 0; x < W; x++) if (rowOut[x] !== rowBuf[x]) { g[y * W + x] = rowOut[x]; colDirty[x] = 1; more = true; }
     }
-    for (let x = 0; x < Wd; x++) {
-      if (!cd[x]) continue;
-      cd[x] = 0;
+    for (let x = 0; x < W; x++) {
+      if (!colDirty[x]) continue;
+      colDirty[x] = 0;
       let unk = 0;
-      for (let y = 0; y < H; y++) { cb[y] = g[y * Wd + x]; if (cb[y] === U) unk++; }
+      for (let y = 0; y < H; y++) { colBuf[y] = g[y * W + x]; if (colBuf[y] === U) unk++; }
       if (!unk) continue;
-      W++;
-      const o = SL(cb, p.cols[x]);
-      if (!o) return 'contradiction';
-      for (let y = 0; y < H; y++) if (o[y] !== U && o[y] !== cb[y]) { g[y * Wd + x] = o[y]; rd[y] = 1; more = true; }
+      if (++work > budget) return { status: 'stuck', work };
+      if (!solveLine(colBuf, cols[x], colOut)) return { status: 'contradiction', work };
+      for (let y = 0; y < H; y++) if (colOut[y] !== colBuf[y]) { g[y * W + x] = colOut[y]; rowDirty[y] = 1; more = true; }
     }
   }
-  for (let i = 0; i < g.length; i++) if (g[i] === U) return 'stuck';
-  return 'solved';
+  for (let i = 0; i < g.length; i++) if (g[i] === U) return { status: 'stuck', work };
+  return { status: verify(p, g) ? 'solved' : 'contradiction', work };
 }
-function PB(p: any, g: Int8Array, budget: number) {
-  let r = LS(p, g);
-  if (r !== 'stuck') return r;
-  let A: Int8Array | null = null;
+function trial(p, g, cell, value, budget) {
+  const gg = g.slice(); gg[cell] = value;
+  const { width: W, height: H } = p;
+  const dr = new Uint8Array(H), dc = new Uint8Array(W);
+  dr[(cell / W) | 0] = 1; dc[cell % W] = 1;
+  const r = lineSolve(p, gg, budget, dr, dc);
+  return { grid: gg, status: r.status, work: r.work };
+}
+// Probing: each unknown cell tried both ways; a contradicting value is ruled out.
+function probe(p, g, budget) {
+  let work = 0;
+  let r = lineSolve(p, g, budget);
+  work += r.work;
+  if (r.status !== 'stuck' || work > budget) return { status: r.status, work };
   for (let moved = true; moved;) {
     moved = false;
     for (let cell = 0; cell < g.length; cell++) {
-      if (g[cell] !== U || W > budget) continue;
-      let solved: Int8Array | null = null;
-      for (const v of [F, E]) {
-        const t = g.slice();
-        t[cell] = v;
-        const dr = new Uint8Array(p.h), dc = new Uint8Array(p.w);
-        dr[(cell / p.w) | 0] = 1; dc[cell % p.w] = 1;
-        const s = LS(p, t, dr, dc);
-        if (s === 'solved') { solved = t; break; }
-        if (s === 'contradiction') { g[cell] = 3 - v; moved = true; break; }
-        if (v === F) A = t;
-        else if (A) {
-          let ch = false;
-          for (let i = 0; i < g.length; i++) if (g[i] === U && A[i] !== U && A[i] === t[i]) { g[i] = t[i]; ch = true; }
-          if (ch) moved = true;
+      if (g[cell] !== U) continue;
+      const a = trial(p, g, cell, F, budget - work);
+      work += a.work;
+      if (a.status === 'solved') { g.set(a.grid); return { status: 'solved', work }; }
+      const b = trial(p, g, cell, E, budget - work);
+      work += b.work;
+      if (work > budget) return { status: 'stuck', work };
+      if (b.status === 'solved' && a.status === 'contradiction') { g.set(b.grid); return { status: 'solved', work }; }
+      if (a.status === 'contradiction' && b.status === 'contradiction') return { status: 'contradiction', work };
+      let changed = false;
+      if (a.status === 'contradiction') { g.set(b.grid); changed = true; }
+      else if (b.status === 'contradiction') { g.set(a.grid); changed = true; }
+      else {
+        for (let i = 0; i < g.length; i++) {
+          if (g[i] === U && a.grid[i] !== U && a.grid[i] === b.grid[i]) { g[i] = a.grid[i]; changed = true; }
+        }
+        if (changed) {
+          r = lineSolve(p, g, budget - work);
+          work += r.work;
+          if (r.status !== 'stuck') return { status: r.status, work };
         }
       }
-      if (solved) { g.set(solved); return 'solved'; }
-      if (W > budget) return 'stuck';
-    }
-    if (moved) {
-      const s2 = LS(p, g);
-      if (s2 !== 'stuck') return s2;
+      if (changed) moved = true;
     }
   }
-  return 'stuck';
+  return { status: 'stuck', work };
 }
-function LM(clue: number[], bel: Float64Array) {
+// Weighted line marginals (counting DP). bel[i] in (0,1). Returns Float64Array or null.
+function lineMarg(clue, bel) {
   const L = bel.length, k = clue.length;
   const lp = new Float64Array(L + 1);
   for (let i = 0; i < L; i++) lp[i + 1] = lp[i] + (bel[i] <= 0 ? -1e9 : Math.log(bel[i]));
-  const prod = (a: number, b: number) => Math.exp(lp[b] - lp[a]);
+  const prod = (a, b) => Math.exp(lp[b] - lp[a]);
   const fwd = new Float64Array((k + 1) * (L + 1)), bwd = new Float64Array((k + 1) * (L + 2));
   fwd[0] = 1;
   for (let i = 0; i < L; i++) fwd[i + 1] = fwd[i] * (1 - bel[i]);
@@ -141,7 +172,10 @@ function LM(clue: number[], bel: Float64Array) {
       const s = i - len;
       if (s >= 0) {
         const pr = prod(s, i);
-        if (pr > 0) v += j === 1 ? fwd[s] * pr : s >= 1 ? fwd[pb + s - 1] * (1 - bel[s - 1]) * pr : 0;
+        if (pr > 0) {
+          if (j === 1) v += fwd[s] * pr;
+          else if (s >= 1) v += fwd[pb + s - 1] * (1 - bel[s - 1]) * pr;
+        }
       }
       fwd[base + i] = v;
     }
@@ -156,7 +190,10 @@ function LM(clue: number[], bel: Float64Array) {
       const e = i + len;
       if (e <= L) {
         const pr = prod(i, e);
-        if (pr > 0) v += j === k - 1 ? bwd[k * (L + 2) + e] * pr : e < L ? bwd[nb + e + 1] * (1 - bel[e]) * pr : 0;
+        if (pr > 0) {
+          if (j === k - 1) v += bwd[k * (L + 2) + e] * pr;
+          else if (e < L) v += bwd[nb + e + 1] * (1 - bel[e]) * pr;
+        }
       }
       bwd[base + i] = v;
     }
@@ -166,13 +203,12 @@ function LM(clue: number[], bel: Float64Array) {
     let s = 0;
     for (let j = 0; j < k; j++) {
       const len = clue[j];
-      for (let st0 = i - len + 1; st0 <= i; st0++) {
-        if (st0 < 0 || st0 + len > L) continue;
-        const pr = prod(st0, st0 + len);
+      for (let s0 = i - len + 1; s0 <= i; s0++) {
+        if (s0 < 0 || s0 + len > L) continue;
+        const e = s0 + len, pr = prod(s0, e);
         if (pr === 0) continue;
-        const e = st0 + len;
-        const left = j === 0 ? fwd[st0] : st0 >= 1 ? fwd[j * (L + 1) + st0 - 1] * (1 - bel[st0 - 1]) : 0;
-        const right = j === k - 1 ? bwd[k * (L + 2) + e] : e < L ? bwd[(j + 1) * (L + 2) + e + 1] * (1 - bel[e]) : 0;
+        const left = j === 0 ? fwd[s0] : (s0 >= 1 ? fwd[j * (L + 1) + s0 - 1] * (1 - bel[s0 - 1]) : 0);
+        const right = j === k - 1 ? bwd[k * (L + 2) + e] : (e < L ? bwd[(j + 1) * (L + 2) + e + 1] * (1 - bel[e]) : 0);
         s += left * pr * right;
       }
     }
@@ -180,113 +216,104 @@ function LM(clue: number[], bel: Float64Array) {
   }
   return m;
 }
-function BP(p: any, g: Int8Array, iters: number) {
-  const Wd = p.w, H = p.h, n = Wd * H;
+// Loopy BP (3 iters, damping 0.5). Returns beliefs or null. st.work counts DP calls.
+function beliefProp(p, g, st) {
+  const { width: W, height: H } = p;
+  const n = W * H;
   let tot = 0;
   for (let y = 0; y < H; y++) for (const c of p.rows[y]) tot += c;
   const prior = tot / n, lp = Math.log(prior / (1 - prior));
   const r = new Float64Array(n).fill(prior), c = new Float64Array(n).fill(prior), b = new Float64Array(n);
-  const rb = new Float64Array(Wd), cb = new Float64Array(H);
-  const clamp = (v: number) => (v < 0.001 ? 0.001 : v > 0.999 ? 0.999 : v);
-  const cmb = (l1: number, l2: number) => 1 / (1 + Math.exp(-(l1 + l2)));
-  for (let it = 0; it < iters; it++) {
-    let maxd = 0;
+  const rb = new Float64Array(W), cb = new Float64Array(H);
+  const clamp = v => v < 0.001 ? 0.001 : v > 0.999 ? 0.999 : v;
+  const combine = (l1, l2) => 1 / (1 + Math.exp(-(l1 + l2)));
+  for (let it = 0; it < 3; it++) {
     for (let y = 0; y < H; y++) {
-      for (let x = 0; x < Wd; x++) {
-        const i = y * Wd + x;
-        rb[x] = g[i] === F ? 1 : g[i] === E ? 0 : clamp(cmb(lp, Math.log(c[i] / (1 - c[i]))));
-      }
-      W += 2;
-      const m = LM(p.rows[y], rb);
+      for (let x = 0; x < W; x++) { const i = y * W + x; rb[x] = g[i] === F ? 1 : g[i] === E ? 0 : clamp(combine(lp, Math.log(c[i] / (1 - c[i])))); }
+      st.work++;
+      const m = lineMarg(p.rows[y], rb);
       if (!m) return null;
-      for (let x = 0; x < Wd; x++) {
-        const i = y * Wd + x;
-        if (g[i] !== U) continue;
-        const d = Math.abs(m[x] - r[i]);
-        if (d > maxd) maxd = d;
-        r[i] = r[i] * 0.5 + m[x] * 0.5;
-      }
+      for (let x = 0; x < W; x++) { const i = y * W + x; if (g[i] === U) r[i] = r[i] * 0.5 + m[x] * 0.5; }
     }
-    for (let x = 0; x < Wd; x++) {
-      for (let y = 0; y < H; y++) {
-        const i = y * Wd + x;
-        cb[y] = g[i] === F ? 1 : g[i] === E ? 0 : clamp(cmb(lp, Math.log(r[i] / (1 - r[i]))));
-      }
-      W += 2;
-      const m = LM(p.cols[x], cb);
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) { const i = y * W + x; cb[y] = g[i] === F ? 1 : g[i] === E ? 0 : clamp(combine(lp, Math.log(r[i] / (1 - r[i])))); }
+      st.work++;
+      const m = lineMarg(p.cols[x], cb);
       if (!m) return null;
-      for (let y = 0; y < H; y++) {
-        const i = y * Wd + x;
-        if (g[i] !== U) continue;
-        const d = Math.abs(m[y] - c[i]);
-        if (d > maxd) maxd = d;
-        c[i] = c[i] * 0.5 + m[y] * 0.5;
-      }
+      for (let y = 0; y < H; y++) { const i = y * W + x; if (g[i] === U) c[i] = c[i] * 0.5 + m[y] * 0.5; }
     }
-    if (maxd < 0.002) break;
   }
   for (let i = 0; i < n; i++) {
     if (g[i] === F) { b[i] = 1; continue; }
     if (g[i] === E) { b[i] = 0; continue; }
-    b[i] = cmb(lp + Math.log(r[i] / (1 - r[i])), Math.log(c[i] / (1 - c[i])));
+    b[i] = combine(lp + Math.log(r[i] / (1 - r[i])), Math.log(c[i] / (1 - c[i])));
   }
   return b;
 }
-function SO(p: any) {
-  const n = p.w * p.h;
-  const budget = n >= 2500 ? 100000 : n >= 1500 ? 220000 : 60000;
-  const startW = W;
-  const g = new Int8Array(n);
-  const pr = PB(p, g, startW + 120000);
-  if (pr === 'solved') return g;
-  let beliefs: Float64Array | null = null, sinceBP = 1e9;
-  const rec = (gg: Int8Array): Int8Array | null => {
-    if (W - startW > budget) return null;
-    const s = LS(p, gg);
-    if (s === 'contradiction' || W - startW > budget) return null;
-    if (s === 'solved') return gg;
-    if (!beliefs || sinceBP >= 4) { beliefs = BP(p, gg, 3); sinceBP = 0; }
-    const b = beliefs;
+// Solve one puzzle. Work budget is deterministic (line-solve calls).
+function solvePuzzle(p, budget) {
+  const st = { work: 0, nodes: 0, sinceBP: 1e9, beliefs: null };
+  const g0 = new Int8Array(p.width * p.height);
+  const n = p.width * p.height;
+  // Probe at root for small/medium puzzles (helps i005-class); skip for the big ones.
+  if (n < 2500) {
+    const pr = probe(p, g0, Math.min(200000, budget));
+    st.work += pr.work;
+    if (pr.status === 'solved') return { grid: g0, work: st.work };
+    if (pr.status === 'contradiction') return { grid: null, work: st.work };
+  }
+  const rec = (g) => {
+    if (st.work > budget) return null;
+    const s = lineSolve(p, g, budget - st.work);
+    st.work += s.work;
+    if (s.status === 'contradiction') return null;
+    if (s.status === 'solved') return g;
+    if (!st.beliefs || st.sinceBP >= 4) { st.beliefs = beliefProp(p, g, st); st.sinceBP = 0; }
+    const b = st.beliefs;
+    st.nodes++;
     if (b) {
       let bi = -1, bc = -1;
-      for (let i = 0; i < n; i++) if (gg[i] === U) { const cc = Math.abs(b[i] - 0.5); if (cc > bc) { bc = cc; bi = i; } }
+      for (let i = 0; i < g.length; i++) if (g[i] === U) { const cc = Math.abs(b[i] - 0.5); if (cc > bc) { bc = cc; bi = i; } }
       if (bi >= 0) {
         for (const v of b[bi] >= 0.5 ? [F, E] : [E, F]) {
-          const g2 = gg.slice();
-          g2[bi] = v;
-          sinceBP++;
+          const g2 = g.slice(); g2[bi] = v;
+          st.sinceBP++;
           const r = rec(g2);
           if (r) return r;
-          if (W - startW > budget) return null;
+          if (st.work > budget) return null;
         }
         return null;
       }
     }
-    for (let i = 0; i < n; i++) if (gg[i] === U) {
+    for (let i = 0; i < g.length; i++) if (g[i] === U) {
       for (const v of [F, E]) {
-        const g2 = gg.slice();
-        g2[i] = v;
+        const g2 = g.slice(); g2[i] = v;
         const r = rec(g2);
         if (r) return r;
-        if (W - startW > budget) return null;
+        if (st.work > budget) return null;
       }
       return null;
     }
     return null;
   };
-  return rec(g) ?? g;
+  const r = rec(g0);
+  if (r) return { grid: r, work: st.work };
+  // Best effort: propagate once more and fill remaining unknowns by belief (or '.').
+  const g = g0.slice();
+  const s = lineSolve(p, g, budget - st.work);
+  st.work += s.work;
+  const b = beliefProp(p, g, st);
+  for (let i = 0; i < g.length; i++) if (g[i] === U) g[i] = b && b[i] >= 0.5 ? F : E;
+  return { grid: g, work: st.work };
 }
-const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
-const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-for (const id of readdirSync(I).sort()) {
-  const p = PA(readFileSync(join(I, id, 'puzzle.txt'), 'utf8'));
-  const g = SO(p);
-  const rows: string[] = [];
-  for (let y = 0; y < p.h; y++) {
-    let s = '';
-    for (let x = 0; x < p.w; x++) s += g[y * p.w + x] === F ? '#' : '.';
-    rows.push(s);
-  }
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), rows.join('\n') + '\n');
+for (let i = 1; i <= 10; i++) {
+  const id = 'i' + String(i).padStart(3, '0');
+  const p = readPuzzle(id);
+  const budget = 100000;
+  const { grid } = solvePuzzle(p, budget);
+  const outDir = `/output/${id}`;
+  fs.mkdirSync(outDir, { recursive: true });
+  const content = Array.from({ length: p.height }, (_, y) =>
+    Array.from({ length: p.width }, (_, x) => grid[y * p.width + x] === F ? '#' : '.').join('')).join('\n') + '\n';
+  fs.writeFileSync(`${outDir}/solution.txt`, content);
 }
